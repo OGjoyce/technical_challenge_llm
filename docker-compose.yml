@@ -1,0 +1,162 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# docker-compose.yml — Palo Blanco: Buscador de Propiedades
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Orquesta tres servicios:
+#   mysql    → Base de datos MySQL 8.0
+#   backend  → API FastAPI (Python)
+#   frontend → Vue 3 con Vite preview
+#
+# RED ENTRE CONTENEDORES (palo-blanco-net):
+#   Los tres servicios comparten la red bridge "palo-blanco-net".
+#   Dentro de esta red, cada contenedor es alcanzable por su nombre de servicio:
+#
+#     frontend → llama a "http://backend:8000"  (backend es el hostname)
+#     backend  → llama a "mysql:3306"           (mysql es el hostname)
+#
+#   Esto funciona porque Docker configura DNS interno por red bridge:
+#   el nombre del servicio en docker-compose se convierte en un registro DNS
+#   que resuelve a la IP del contenedor dentro de esa red.
+#
+#   ┌──────────────────────────────────────────────────┐
+#   │              palo-blanco-net (bridge)             │
+#   │                                                   │
+#   │  [pb_frontend:8080] ──/api/*──► [pb_backend:8000]│
+#   │                                       │           │
+#   │                                  [pb_mysql:3306]  │
+#   └──────────────────────────────────────────────────┘
+#
+# INICIO:
+#   1. cp .env.example .env
+#   2. Editar .env y agregar tu OPENAI_API_KEY
+#   3. docker compose up --build
+#   4. Abrir http://localhost:8080
+# ══════════════════════════════════════════════════════════════════════════════
+
+version: '3.8'
+
+# ── Red compartida ─────────────────────────────────────────────────────────────
+networks:
+  palo-blanco-net:
+    driver: bridge
+    # Sin "external: true" — Docker Compose crea esta red automáticamente
+    # y la destruye con "docker compose down"
+
+# ── Volúmenes persistentes ─────────────────────────────────────────────────────
+volumes:
+  mysql_data:
+    # Volumen gestionado por Docker: persiste los datos de MySQL entre reinicios.
+    # Sin esto, cada "docker compose down" borraría toda la base de datos.
+
+# ══════════════════════════════════════════════════════════════════════════════
+services:
+
+  # ── MySQL 8.0 ────────────────────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: pb_mysql
+
+    # Conectar a la red compartida (necesario para que backend pueda alcanzarlo)
+    networks:
+      - palo-blanco-net
+
+    environment:
+      # Variables leídas del archivo .env en la raíz del proyecto
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE:      ${DB_NAME}
+      MYSQL_USER:          ${DB_USER}
+      MYSQL_PASSWORD:      ${DB_PASSWORD}
+
+    volumes:
+      # 1. Persistencia de datos: los archivos de MySQL se guardan en el volumen
+      - mysql_data:/var/lib/mysql
+
+      # 2. Scripts de inicialización:
+      #    MySQL ejecuta automáticamente todos los .sql que encuentre en
+      #    /docker-entrypoint-initdb.d/ cuando el contenedor arranca por primera vez.
+      #    El orden de ejecución es alfabético, por eso:
+      #    schema.sql  → se ejecuta primero (crea la tabla)
+      #    seed_data.sql → se ejecuta segundo (inserta los datos)
+      - ./backend/persistencia:/docker-entrypoint-initdb.d:ro
+
+    # Exponer puerto al host — mapeado a 3307 para evitar conflicto con MySQL local
+    ports:
+      - "3307:3306"
+
+    # Healthcheck: Docker no marcará mysql como "healthy" hasta que mysqladmin
+    # confirme que el servidor acepta conexiones. El backend espera este estado.
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+    restart: unless-stopped
+
+  # ── Backend FastAPI ───────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pb_backend
+
+    networks:
+      - palo-blanco-net
+
+    # Espera a que MySQL esté "healthy" antes de arrancar.
+    # Sin esto, FastAPI arrancaría antes de que MySQL acepte conexiones y fallaría.
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+    environment:
+      # ── Conexión a base de datos ────────────────────────────────────────
+      # DB_HOST = "mysql" es el nombre del servicio en este docker-compose.
+      # Docker resuelve "mysql" → IP del contenedor pb_mysql dentro de palo-blanco-net.
+      DB_HOST:     mysql
+      DB_PORT:     3306
+      DB_USER:     ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME:     ${DB_NAME}
+
+      # ── OpenAI ─────────────────────────────────────────────────────────
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      LLM_TIMEOUT:    30
+
+      # ── Directorio de imágenes (montado como volumen abajo) ─────────────
+      IMAGES_DIR: /app/images
+
+    volumes:
+      # Montar la carpeta de imágenes del host en el contenedor (solo lectura).
+      # FastAPI sirve estos archivos desde GET /images/{filename}.
+      - ./images:/app/images:ro
+
+    ports:
+      - "8002:8000"
+
+    restart: unless-stopped
+
+  # ── Frontend Vue 3 ───────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pb_frontend
+
+    networks:
+      - palo-blanco-net
+
+    # Espera a que el backend esté levantado antes de arrancar el frontend.
+    depends_on:
+      - backend
+
+    # Sin variables de entorno adicionales.
+    # El proxy de Vite (vite.config.js preview.proxy) redirige:
+    #   /api/*    → http://backend:8000  (resuelto por DNS de palo-blanco-net)
+    #   /images/* → http://backend:8000
+
+    ports:
+      - "8090:8080"
+
+    restart: unless-stopped
